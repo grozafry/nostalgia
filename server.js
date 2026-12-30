@@ -5,12 +5,18 @@
  * by asking the Claude CLI (`claude -p`) on this machine. No API key is needed:
  * the CLI uses whatever Claude login this machine already has.
  *
+ * Every player runs this server on their own machine: their page forges through it with their own
+ * Claude CLI. For the shared world, players join ONE of these servers (the "World server" field),
+ * and forges made on any machine are shared with the whole room over that server.
+ *
  * Run locally:   npm install && npm start
  * Env:
  *   PORT                 HTTP / WebSocket port (default 3000)
  *   FORGE_MODEL          model for the Forge (default "sonnet"; any `claude --model` value)
- *   FORGE_ALLOW_REMOTE   set to 1 to let players on other machines use the Forge
- *                        (by default only this machine can, because each forge runs on your Claude account)
+ *   FORGE_ALLOW_REMOTE   set to 1 to let players on other machines forge through THIS machine's
+ *                        Claude account (by default each player forges on their own machine)
+ *   FORGE_TRUSTED_ONLY   set to 1 to relay only code this server forged itself (for a host-only game
+ *                        where nobody else forges); by default code forged on every player's machine is shared
  */
 
 const { WebSocketServer, WebSocket } = require('ws');
@@ -25,6 +31,8 @@ const { SYSTEM_PROMPT } = require('./forge-prompt');
 const PORT = process.env.PORT || 3000;
 const FORGE_MODEL = process.env.FORGE_MODEL || 'sonnet';
 const FORGE_ALLOW_REMOTE = process.env.FORGE_ALLOW_REMOTE === '1';
+const FORGE_TRUSTED_ONLY = process.env.FORGE_TRUSTED_ONLY === '1';
+const MAX_CODE_CHARS = 20_000;
 const FORGE_TIMEOUT_MS = 180_000;
 const FORGE_MAX_PARALLEL = 2;
 
@@ -83,7 +91,7 @@ function readBody(req, limit = 16 * 1024) {
 
 async function handleForgeRequest(req, res) {
     if (!FORGE_ALLOW_REMOTE && !isLoopback(req.socket.remoteAddress)) {
-        return sendJson(res, 403, { error: 'The Forge only runs for players on the host machine (set FORGE_ALLOW_REMOTE=1 to allow others).' });
+        return sendJson(res, 403, { error: 'Forging runs on your own machine: start the game there (npm start), open http://localhost:3000 and enter this server as the World server.' });
     }
     let idea;
     try {
@@ -204,11 +212,12 @@ function normaliseForge(d) {
     return forge;
 }
 
-// ── Trusted code ──────────────────────────────────────────────────────────────
-// A forge carries JavaScript that runs in every player's browser. So that a player cannot send
-// hand-written code to the others, the server relays only code that it produced itself: from the
-// Forge (Claude CLI) or from the bundled forges.json. Anything else is stripped before relaying.
-// Hashes of forged code are kept in .forged-code.json so objects stay alive after a restart.
+// ── Shared code ───────────────────────────────────────────────────────────────
+// A forge carries JavaScript that runs in every player's browser. Players forge on their own
+// machines, so by default the code they share is relayed to the room (play with people you trust).
+// Oversized code is always dropped. With FORGE_TRUSTED_ONLY=1 the server relays only code it
+// produced itself (its own Forge or forges.json); hashes of forged code are kept in
+// .forged-code.json so objects stay alive after a restart.
 const TRUST_FILE = path.join(__dirname, '.forged-code.json');
 const trustedCode = new Set();
 const hashCode = code => crypto.createHash('sha256').update(code).digest('hex');
@@ -224,14 +233,15 @@ function trustForge(forge) {
     fs.writeFile(TRUST_FILE, JSON.stringify([...trustedCode]), () => { });
 }
 
-/** Blank any code field of obj that the server did not produce. Returns true if something was removed. */
+/** Blank any code field of obj that may not be relayed. Returns true if something was removed. */
 function stripUntrustedCode(obj, keys) {
     let stripped = false;
     if (!obj || typeof obj !== 'object') return false;
     for (const k of keys) {
         const c = obj[k];
         if (c == null || c === '') continue;
-        if (typeof c !== 'string' || !trustedCode.has(hashCode(c))) { obj[k] = ''; stripped = true; }
+        const ok = typeof c === 'string' && c.length <= MAX_CODE_CHARS && (!FORGE_TRUSTED_ONLY || trustedCode.has(hashCode(c)));
+        if (!ok) { obj[k] = ''; stripped = true; }
     }
     return stripped;
 }
@@ -255,9 +265,12 @@ async function forgeFromIdea(idea) {
 }
 
 httpServer.listen(PORT, () => {
+    const lan = Object.values(os.networkInterfaces()).flat()
+        .filter(a => a && a.family === 'IPv4' && !a.internal).map(a => `${a.address}:${PORT}`);
     console.log(`🎮 Nostalgia Engine running on http://localhost:${PORT}`);
-    console.log(`   WebSocket ready on ws://localhost:${PORT}`);
-    console.log(`   AI Forge: Claude CLI, model "${FORGE_MODEL}"${FORGE_ALLOW_REMOTE ? ' (open to every player)' : ' (host machine only)'}`);
+    if (lan.length) console.log(`   Friends join your world by entering ${lan.join(' or ')} as the World server`);
+    console.log(`   AI Forge: Claude CLI, model "${FORGE_MODEL}"${FORGE_ALLOW_REMOTE ? ' (open to every player)' : ' (players on this machine)'}`);
+    if (FORGE_TRUSTED_ONLY) console.log('   Relaying only code forged by this server (FORGE_TRUSTED_ONLY=1)');
 });
 
 // ── WebSocket: attach to the same HTTP server ──────────────────────────────────

@@ -11,14 +11,14 @@ npm start            # http://localhost:3000
 
 You need Node.js 18+ and the Claude Code CLI, logged in, for the Forge. Everything else works without it, and the Forge panel shows a clear error if the CLI is missing.
 
-To test multiplayer, open two browser tabs with the same room code.
+To test multiplayer, open two browser tabs with the same room code. To test the real setup (each player forging on their own machine), run a second server with `PORT=3001 npm start`, open `http://localhost:3001` and enter `localhost:3000` as the World server.
 
 ## Where things live
 
 | File | What's in it |
 |---|---|
 | `game_mp.html` | The game: world, physics, player, forge builder (`buildGeomFromForgeDef`, `makeForgeMesh`), the Forge client (`forgeItem`), multiplayer client, video relay |
-| `server.js` | Static files, `POST /api/forge` (Claude CLI), WebSocket rooms, the trusted-code check |
+| `server.js` | Static files, `POST /api/forge` (Claude CLI, local players), WebSocket rooms for the shared world, code relay checks |
 | `forge-prompt.js` | The rules the AI follows when it designs an object |
 | `forges.json` | Built-in forges |
 

@@ -572,6 +572,8 @@
         <div id="mp-inputs">
             <input type="text" id="mp-name" placeholder="Your Name" maxlength="16" style="width:160px">
             <input type="text" id="mp-room" placeholder="Room Code" maxlength="20" style="width:140px" value="world1">
+            <input type="text" id="mp-server" placeholder="World server (blank = host here)" maxlength="120" style="width:260px"
+                title="Leave blank to host the world on this computer. To join a friend, enter their address, e.g. 192.168.1.20:3000">
         </div>
         <button class="start-btn" onclick="startGame()">▶ INITIALIZE WORLD</button>
         <p style="font-size:0.75em; color:#666; margin-top:10px;">WASD · Mouse · Space=Jump · E=Interact · T=Forge something · Tab=Cycle Forges · R=Delete · C=Colors</p>
@@ -2130,9 +2132,19 @@
             // ── MULTIPLAYER CLIENT ───────────────────────────────────────────
             // ═══════════════════════════════════════════════════════════════════
 
-            // Change this to match your server URL if deployed remotely
-            // Auto-detect server URL: works locally AND when deployed
-            const MP_SERVER = (location.protocol === 'https:' ? 'wss://' : 'ws://') + location.host;
+            // Every player runs their own server (it forges with their own Claude CLI). The world itself
+            // (players, objects, video) lives on ONE shared server: blank = the one this page came from,
+            // or a friend's address such as 192.168.1.20:3000 (also settable with ?server=...).
+            const mpServerInput = document.getElementById('mp-server');
+            mpServerInput.value = new URLSearchParams(location.search).get('server') || localStorage.getItem('nostalgiaServer') || '';
+            function mpServerUrl() {
+                const raw = mpServerInput.value.trim();
+                localStorage.setItem('nostalgiaServer', raw);
+                if (!raw) return (location.protocol === 'https:' ? 'wss://' : 'ws://') + location.host;
+                if (/^wss?:\/\//i.test(raw)) return raw;
+                if (/^https?:\/\//i.test(raw)) return raw.replace(/^http/i, 'ws');
+                return 'ws://' + raw;
+            }
 
             let mpSocket = null;
             let mpMyId = null;
@@ -2242,10 +2254,11 @@
                 const room = (document.getElementById('mp-room').value.trim() || 'world1');
 
                 mpSetStatus(false, 'Connecting…');
+                const serverUrl = mpServerUrl();
                 try {
-                    mpSocket = new WebSocket(MP_SERVER);
+                    mpSocket = new WebSocket(serverUrl);
                 } catch (e) {
-                    mpSetStatus(false, 'Server unreachable (run server.js)');
+                    mpSetStatus(false, `Bad world server address: ${serverUrl}`);
                     return;
                 }
 
@@ -2261,7 +2274,7 @@
                 };
 
                 mpSocket.onerror = () => {
-                    mpSetStatus(false, 'Server unreachable (run server.js)');
+                    mpSetStatus(false, `World server unreachable: ${serverUrl.replace(/^wss?:\/\//, '')}`);
                 };
 
                 mpSocket.onmessage = (evt) => {
