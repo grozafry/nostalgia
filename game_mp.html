@@ -741,6 +741,7 @@
             const _scratchV1 = new THREE.Vector3();
             const _scratchV2 = new THREE.Vector3();
             const _scratchV2d = new THREE.Vector2(0, 0);
+            const _solidCheckBox = new THREE.Box3(); // scratch for solid push-out loop
             const _ghostRay = new THREE.Raycaster();
             const _moveRay1 = new THREE.Raycaster();
             const _moveRay2 = new THREE.Raycaster();
@@ -1413,6 +1414,8 @@
                     updateUI();
                     // Mark as owned by this player (used by video frame relay)
                     mesh.userData._mpIsOwner = true;
+                    // Ensure AABB cache is computed fresh after first render
+                    mesh.userData._wbox = null;
                     mpSend({ type: 'place_object', objData }); // ← sync placement
                 }
             }
@@ -1656,6 +1659,10 @@ JSON SCHEMA — HELD ITEM:
                     // ── PLAYER JUMP / GRAVITY ────────────────────────────────────────
                     if (!isDriving) {
                         playerVelY += GRAVITY;
+                        // Terminal velocity — prevents tunneling through objects during long falls
+                        if (playerVelY < -1.2) playerVelY = -1.2;
+
+                        const prevY = player.position.y;
                         player.position.y += playerVelY;
 
                         // Floor check
@@ -1668,9 +1675,13 @@ JSON SCHEMA — HELD ITEM:
                             isOnGround = false;
                         }
 
-                        // Block collision from above — reuse scratch raycaster + position
-                        _downRay.ray.origin.copy(player.position);
-                        _downRay.near = 0; _downRay.far = 1.8;
+                        // Block/AI-object collision from above.
+                        // Shoot from PREVIOUS position so fast falls never skip past a surface.
+                        // Far = exact distance fallen this frame + 0.5 buffer + base 1.8 (for standing check).
+                        const fallDelta = prevY - player.position.y; // positive when falling
+                        _downRay.ray.origin.set(player.position.x, prevY, player.position.z);
+                        _downRay.near = 0;
+                        _downRay.far = Math.max(1.8, fallDelta + 0.5);
                         const blockHits = _downRay.intersectObjects(_cachedSolid, true);
                         if (blockHits.length > 0 && playerVelY <= 0) {
                             player.position.y = blockHits[0].point.y + 1.6;
@@ -1707,6 +1718,67 @@ JSON SCHEMA — HELD ITEM:
                                 !_moveRay2.intersectObjects(_cachedSolid, true).length &&
                                 !_ghostRay.intersectObjects(_cachedSolid, true).length) {
                                 player.position.add(_scratchV2);
+                            }
+                        }
+
+                        // ── SOLID PUSH-OUT (sphere-AABB) ────────────────────────────────
+                        // After any movement, correct overlaps with solid objects.
+                        // This makes AI Forge objects truly solid from ALL directions and angles —
+                        // the ray check above is a fast first-pass; this is the authoritative fix.
+                        // Only corrects X/Z so it never fights the vertical gravity/downRay system.
+                        {
+                            const PR = 0.45; // player horizontal capsule radius
+                            const pFeetY = player.position.y - 1.6;
+                            const pTopY  = player.position.y + 0.1;
+                            for (let _si = 0; _si < _cachedSolid.length; _si++) {
+                                const _so = _cachedSolid[_si];
+                                // Horizontal distance cull (6 unit radius)
+                                const _qdx = player.position.x - _so.position.x;
+                                const _qdz = player.position.z - _so.position.z;
+                                if (_qdx * _qdx + _qdz * _qdz > 36) continue;
+
+                                // Use cached AABB for static objects; recompute for moving ones
+                                const _isStatic = _so.userData._settled || _so.userData.physics === false;
+                                let _b;
+                                if (_isStatic) {
+                                    if (!_so.userData._wbox) {
+                                        _so.userData._wbox = new THREE.Box3().setFromObject(_so);
+                                    }
+                                    _b = _so.userData._wbox;
+                                } else {
+                                    _solidCheckBox.setFromObject(_so);
+                                    _b = _solidCheckBox;
+                                }
+
+                                // Skip if player body (feet→head) has no Y overlap with object
+                                if (pTopY < _b.min.y || pFeetY > _b.max.y) continue;
+
+                                // Closest point on box XZ to player XZ
+                                const _cx = Math.max(_b.min.x, Math.min(player.position.x, _b.max.x));
+                                const _cz = Math.max(_b.min.z, Math.min(player.position.z, _b.max.z));
+                                const _ex = player.position.x - _cx;
+                                const _ez = player.position.z - _cz;
+                                const _eSq = _ex * _ex + _ez * _ez;
+                                if (_eSq >= PR * PR) continue; // no overlap
+
+                                if (_eSq < 1e-6) {
+                                    // Player center is fully inside box XZ — push out via nearest wall
+                                    const _dMinX = player.position.x - _b.min.x;
+                                    const _dMaxX = _b.max.x - player.position.x;
+                                    const _dMinZ = player.position.z - _b.min.z;
+                                    const _dMaxZ = _b.max.z - player.position.z;
+                                    const _md = Math.min(_dMinX, _dMaxX, _dMinZ, _dMaxZ);
+                                    if (_md === _dMinX)      player.position.x = _b.min.x - PR;
+                                    else if (_md === _dMaxX) player.position.x = _b.max.x + PR;
+                                    else if (_md === _dMinZ) player.position.z = _b.min.z - PR;
+                                    else                     player.position.z = _b.max.z + PR;
+                                } else {
+                                    // Partial overlap — push out radially
+                                    const _eLen = Math.sqrt(_eSq);
+                                    const _push = PR - _eLen;
+                                    player.position.x += (_ex / _eLen) * _push;
+                                    player.position.z += (_ez / _eLen) * _push;
+                                }
                             }
                         }
 
@@ -1768,6 +1840,8 @@ JSON SCHEMA — HELD ITEM:
                                 if (obj.geometry.type === 'SphereGeometry') halfH = obj.geometry.parameters.radius * obj.scale.y;
                                 else if (obj.geometry.parameters?.height) halfH = (obj.geometry.parameters.height / 2) * obj.scale.y;
                                 const halfW = 0.5 * Math.max(obj.scale.x, obj.scale.z);
+                                // Cap fall speed to prevent tunneling through surfaces
+                                if (obj.userData.velocity.y < -1.5) obj.userData.velocity.y = -1.5;
 
                                 // Lateral collision — reuse scratch vector, no new allocations
                                 const lvx = obj.userData.velocity.x, lvz = obj.userData.velocity.z;
@@ -1785,8 +1859,10 @@ JSON SCHEMA — HELD ITEM:
                                 }
 
                                 obj.position.add(obj.userData.velocity);
-                                // Flush matrixWorld immediately so same-frame raycasts see the new position
-                                obj.updateWorldMatrix(true, false);
+                                // Flush matrixWorld + invalidate AABB cache so same-frame raycasts and
+                                // the push-out loop see the updated position
+                                obj.updateWorldMatrix(true, true);
+                                obj.userData._wbox = null;
                                 obj.userData.velocity.x *= 0.98;
                                 obj.userData.velocity.z *= 0.98;
 
@@ -1799,9 +1875,11 @@ JSON SCHEMA — HELD ITEM:
                                     const vSq = obj.userData.velocity.x ** 2 + obj.userData.velocity.y ** 2 + obj.userData.velocity.z ** 2;
                                     if (vSq < 0.0001 && !obj.userData.onTick) obj.userData._settled = true;
                                 } else {
-                                    _downRay.ray.origin.copy(obj.position);
+                                    // Shoot from before-move position to prevent tunneling on fast falls
+                                    _downRay.ray.origin.set(obj.position.x, obj.position.y - obj.userData.velocity.y, obj.position.z);
                                     _downRay.ray.direction.copy(_negYVec);
-                                    _downRay.near = 0; _downRay.far = halfH + 0.1;
+                                    _downRay.near = 0;
+                                    _downRay.far = halfH + Math.max(0.1, Math.abs(obj.userData.velocity.y));
                                     const bh = _downRay.intersectObjects(_cachedSolid, true);
                                     if (bh.length > 0 && obj.userData.velocity.y < 0) {
                                         obj.position.y = bh[0].point.y + halfH;
