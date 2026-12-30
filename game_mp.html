@@ -213,9 +213,36 @@
             border-color: #ffd700;
         }
 
-        textarea {
-            height: 75px;
-            resize: none;
+        #forge-status {
+            font-size: 0.75em;
+            color: #bbb;
+            min-height: 1.2em;
+            line-height: 1.4;
+        }
+
+        #forge-status.err {
+            color: #ff8a80;
+        }
+
+        #forge-status.busy::before {
+            content: '';
+            display: inline-block;
+            width: 8px;
+            height: 8px;
+            margin-right: 6px;
+            border-radius: 50%;
+            background: #ffd700;
+            animation: forge-pulse 0.8s ease-in-out infinite alternate;
+        }
+
+        @keyframes forge-pulse {
+            from { opacity: 0.2; }
+            to { opacity: 1; }
+        }
+
+        .forge-btn:disabled {
+            opacity: 0.5;
+            cursor: wait;
         }
 
         .btn-row {
@@ -495,9 +522,15 @@
         }
 
         #mp-players {
+            display: none;
             position: absolute;
-            top: 80px;
+            top: 150px;
             left: 16px;
+            background: rgba(0, 0, 0, 0.45);
+            padding: 4px 8px;
+            border-radius: 3px;
+            max-height: 80px;
+            overflow: hidden;
             color: #ffd700;
             font-size: 0.75em;
             pointer-events: none;
@@ -541,7 +574,7 @@
             <input type="text" id="mp-room" placeholder="Room Code" maxlength="20" style="width:140px" value="world1">
         </div>
         <button class="start-btn" onclick="startGame()">▶ INITIALIZE WORLD</button>
-        <p style="font-size:0.75em; color:#666; margin-top:10px;">WASD · Mouse · Space=Jump · E=Interact · Tab=Cycle Forge · R=Delete · C=Colors</p>
+        <p style="font-size:0.75em; color:#666; margin-top:10px;">WASD · Mouse · Space=Jump · E=Interact · T=Forge something · Tab=Cycle Forges · R=Delete · C=Colors</p>
     </div>
 
     <div id="esc-banner">Press <kbd>Esc</kbd> to unlock cursor &amp; use menus / forge panel</div>
@@ -552,7 +585,7 @@
             <div class="stat">🪙 <span id="coinCount">100</span></div>
         </div>
         <div id="active-item">Equipped: Block</div>
-        <div id="hint">SPACE=Jump · E=Use/Fire · R=Delete · C=Color · M=Map · Tab=Forge · Q=Drop Item</div>
+        <div id="hint">SPACE=Jump · E=Use/Fire · T=Forge · Tab=Cycle · R=Delete · C=Color · M=Map · Q=Drop</div>
         <div id="compass"></div>
     </div>
 
@@ -580,14 +613,11 @@
         <div class="forge-title" onclick="togglePanel('ai-forge')">
             <span>⚡ THE AI FORGE</span><span id="forge-arrow">▼</span>
         </div>
-        <input type="text" id="ai-idea" placeholder="Describe your item (8 words)">
+        <input type="text" id="ai-idea" maxlength="300" placeholder="What should it be? e.g. a bouncing glowing ball">
         <div class="btn-row">
-            <button class="forge-btn" onclick="copyPrompt()">1. Copy Prompt</button>
+            <button class="forge-btn green" id="forge-go" onclick="forgeItem()">⚡ Forge it (Enter)</button>
         </div>
-        <textarea id="ai-response" placeholder="Paste Gemini/Claude JSON response here..."></textarea>
-        <div class="btn-row">
-            <button class="forge-btn green" onclick="spawnAIObject()">2. Spawn Object</button>
-        </div>
+        <div id="forge-status"></div>
     </div>
 
     <!-- TOOLBAR -->
@@ -631,8 +661,7 @@
         window.toggleWeather = () => { };
         window.togglePanel = () => { };
         window.selectColor = () => { };
-        window.copyPrompt = () => { };
-        window.spawnAIObject = () => { };
+        window.forgeItem = () => { };
         window.equipForge = () => { };
 
         try {
@@ -1011,6 +1040,19 @@
             }
 
             // ── BUILD GEOMETRY FROM FORGE DEFINITION ──────────────────────────────────
+            // Colours arrive as numbers or as "0xRRGGBB" / "#RRGGBB" strings. THREE.Color.set() cannot read
+            // "0x..." strings (it warns and leaves the colour white), so parse them here.
+            function parseColor(c, fallback = 0xffffff) {
+                if (typeof c === 'number' && Number.isFinite(c)) return c & 0xffffff;
+                const s = String(c ?? '').trim();
+                const m = s.match(/^(?:0x|#)?([0-9a-f]{6})$/i);
+                if (m) return parseInt(m[1], 16);
+                const m3 = s.match(/^(?:0x|#)?([0-9a-f]{3})$/i);
+                if (m3) return parseInt(m3[1].split('').map(ch => ch + ch).join(''), 16);
+                if (/^[a-z]+$/i.test(s)) { const tmp = new THREE.Color(); tmp.setStyle(s); return tmp.getHex(); }
+                return fallback;
+            }
+
             function buildGeomFromForgeDef(forgeDef) {
                 let geo;
                 if (forgeDef.geometry === 'sphere') geo = new THREE.SphereGeometry(0.5);
@@ -1018,8 +1060,10 @@
                 else geo = new THREE.BoxGeometry(1, 1, 1);
 
                 const mat = new THREE.MeshStandardMaterial();
-                mat.color.set(forgeDef.color || 0xffffff);
+                mat.color.setHex(parseColor(forgeDef.color));
                 const mesh = new THREE.Mesh(geo, mat);
+                // Remember the parts so placing, saving and multiplayer can rebuild the whole object
+                mesh.userData.parts = Array.isArray(forgeDef.parts) ? forgeDef.parts : [];
 
                 const scaleArr = Array.isArray(forgeDef.scale)
                     ? forgeDef.scale
@@ -1039,7 +1083,7 @@
                     else pGeo = new THREE.BoxGeometry(1, 1, 1);
 
                     const pMat = new THREE.MeshStandardMaterial();
-                    pMat.color.set(part.color || 0xffffff);
+                    pMat.color.setHex(parseColor(part.color));
                     const pMesh = new THREE.Mesh(pGeo, pMat);
 
                     const ps = part.scale || [1, 1, 1];
@@ -1057,6 +1101,87 @@
                 return mesh;
             }
 
+            // Compile AI code once. A forge whose code does not compile still builds; it just has no behaviour.
+            function compileForgeCode(code, label) {
+                if (!code) return null;
+                try { return new Function(code); }
+                catch (e) { console.warn(`[forge] ${label} does not compile:`, e.message); return null; }
+            }
+
+            /** A ready-to-use mesh for a forge definition: shape, parts, physics and behaviour. */
+            function makeForgeMesh(def) {
+                const mesh = buildGeomFromForgeDef(def);
+                const tickCode = def.onTickCode || def.onTickString || '';
+                const useCode = def.onUseCode || def.onUseString || '';
+                mesh.userData.physics = def.physics === true;
+                mesh.userData.velocity = new THREE.Vector3(0, 0, 0);
+                mesh.userData.onTickString = tickCode;
+                mesh.userData.onUseString = useCode;
+                const tick = compileForgeCode(tickCode, `${def.name} onTick`);
+                const use = compileForgeCode(useCode, `${def.name} onUse`);
+                if (tick) mesh.userData.onTick = tick;
+                if (use) mesh.userData.onUse = use;
+                mesh.userData.type = 'ai_custom';
+                mesh.userData.name = def.name;
+                return mesh;
+            }
+
+            // ── LIVE CAMERA (video boards) ───────────────────────────────────────────
+            // window.startCamera(mesh): show this player's webcam on the mesh. Only the player who placed the
+            // board opens a camera; everyone else gets its frames over the network (see VIDEO FRAME RELAY).
+            const _cameraStreams = new Set();
+            window.startCamera = (mesh) => {
+                if (!mesh || mesh.userData._camRequested) return;
+                mesh.userData._camRequested = true;
+                mesh.userData.isVideoBoard = true;
+                const canvas = document.createElement('canvas');
+                canvas.width = 512; canvas.height = 384;
+                const ctx = canvas.getContext('2d');
+                const tex = new THREE.CanvasTexture(canvas);
+                mesh.userData.videoCanvas = canvas;
+                mesh.userData._camTex = tex;
+                mesh.material.map = tex;
+                mesh.material.color.setHex(0xffffff);
+                mesh.material.needsUpdate = true;
+                const card = (text) => {
+                    ctx.fillStyle = '#111'; ctx.fillRect(0, 0, canvas.width, canvas.height);
+                    ctx.fillStyle = '#ffd700'; ctx.font = '26px Courier New'; ctx.textAlign = 'center';
+                    ctx.fillText(text, canvas.width / 2, canvas.height / 2);
+                    tex.needsUpdate = true;
+                };
+                if (mesh.userData._mpIsOwner === false) { card('📡 Waiting for video…'); return; }
+                if (!navigator.mediaDevices?.getUserMedia) { card('Camera not available'); notify('📷 This browser cannot use a camera here'); return; }
+                card('📷 Allow camera access…');
+                navigator.mediaDevices.getUserMedia({ video: { width: 640, height: 480 }, audio: false })
+                    .then(stream => {
+                        if (!mesh.parent) { stream.getTracks().forEach(t => t.stop()); return; } // deleted meanwhile
+                        const video = document.createElement('video');
+                        video.muted = true; video.playsInline = true; video.srcObject = stream;
+                        video.play().catch(() => { });
+                        mesh.userData._camStream = stream;
+                        mesh.userData._camVideo = video;
+                        _cameraStreams.add(mesh);
+                        notify('📷 Live camera on');
+                    })
+                    .catch(e => { card('Camera blocked'); notify('📷 Camera blocked: ' + (e.message || e.name)); });
+            };
+            // Draw camera frames into each board's texture (about 30 fps is plenty)
+            setInterval(() => {
+                _cameraStreams.forEach(mesh => {
+                    const v = mesh.userData._camVideo;
+                    if (!mesh.parent) { stopCamera(mesh); return; }
+                    if (!v || v.readyState < 2) return;
+                    const c = mesh.userData.videoCanvas;
+                    c.getContext('2d').drawImage(v, 0, 0, c.width, c.height);
+                    mesh.userData._camTex.needsUpdate = true;
+                });
+            }, 33);
+            function stopCamera(mesh) {
+                mesh.userData._camStream?.getTracks().forEach(t => t.stop());
+                mesh.userData._camStream = null;
+                _cameraStreams.delete(mesh);
+            }
+
             // ── FORGE LIBRARY ─────────────────────────────────────────────────────────
             function rebuildAllForges() {
                 allForges = [...inbuiltForges, ...sharedForges];
@@ -1070,6 +1195,8 @@
                 renderForgeLibrary();
             }
 
+            const escapeHtml = v => String(v).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+
             function renderForgeLibrary() {
                 rebuildAllForges();
                 const list = document.getElementById('forge-library-list');
@@ -1082,7 +1209,7 @@
                 let html = '';
                 const forgeRow = (item, idx) => {
                     const tag = item.itemType === 'held' ? '<span style="color:#aaffaa;font-size:0.65em;margin-right:4px">✋HELD</span>' : '<span style="color:#aaaaff;font-size:0.65em;margin-right:4px">🌐WORLD</span>';
-                    return `<div class="hist-item${currentForgeIndex === idx ? ' forge-active' : ''}" onclick="equipForge(${idx})">${tag}<span>${item.name}</span><span class="re-equip">▶</span></div>`;
+                    return `<div class="hist-item${currentForgeIndex === idx ? ' forge-active' : ''}" onclick="equipForge(${idx})">${tag}<span>${escapeHtml(item.name)}</span><span class="re-equip">▶</span></div>`;
                 };
                 if (inbuiltForges.length > 0) {
                     html += '<div class="forge-section-label">Built-in</div>';
@@ -1108,18 +1235,7 @@
                 const data = allForges[i];
                 currentForgeIndex = i;
 
-                const mesh = buildGeomFromForgeDef(data);
-
-                const tickCode = data.onTickCode || data.onTickString || '';
-                const useCode = data.onUseCode || data.onUseString || '';
-                mesh.userData.physics = data.physics === true;
-                mesh.userData.velocity = new THREE.Vector3(0, 0, 0);
-                mesh.userData.onTickString = tickCode;
-                mesh.userData.onUseString = useCode;
-                if (tickCode) mesh.userData.onTick = new Function(tickCode);
-                if (useCode) mesh.userData.onUse = new Function(useCode);
-                mesh.userData.type = 'ai_custom';
-                mesh.userData.name = data.name;
+                const mesh = makeForgeMesh(data);
 
                 renderer.domElement.requestPointerLock();
                 if (data.itemType === 'held') {
@@ -1177,7 +1293,13 @@
                 updateUI();
             }
 
-            function recreateObject(data) {
+            /** Rebuild a placed object from its saved / network data. remote = placed by another player. */
+            function recreateObject(data, remote = false) {
+                if (!data || !data.pos) return;
+                // The same object can arrive twice (your own save, then the room's copy after a reload): keep one
+                const dup = placedObjectsData.some(d => d.type === data.type && d.pos &&
+                    Math.abs(d.pos.x - data.pos.x) < 0.1 && Math.abs(d.pos.y - data.pos.y) < 0.1 && Math.abs(d.pos.z - data.pos.z) < 0.1);
+                if (dup) return;
                 let mesh;
                 if (data.type === 'block') {
                     mesh = new THREE.Mesh(new THREE.BoxGeometry(1, 1, 1), new THREE.MeshStandardMaterial({ color: data.color || 0x8b4513 }));
@@ -1188,22 +1310,18 @@
                 } else if (data.type === 'torch') {
                     mesh = createTorch();
                 } else if (data.type === 'ai_custom') {
-                    mesh = buildGeomFromForgeDef(data);
-                    mesh.userData.physics = data.physics === true;
-                    mesh.userData.velocity = new THREE.Vector3();
-                    mesh.userData.name = data.name;
-                    mesh.userData.onTickString = data.onTickString;
-                    mesh.userData.onUseString = data.onUseString;
-                    if (data.onTickString) mesh.userData.onTick = new Function(data.onTickString);
-                    if (data.onUseString) mesh.userData.onUse = new Function(data.onUseString);
-                    mesh.userData.type = 'ai_custom';
+                    mesh = makeForgeMesh(data);
+                    // Objects from other players never open this player's camera (they receive the owner's video)
+                    mesh.userData._mpIsOwner = !remote;
                     aiObjects.push(mesh);
+                    window.aiObjects = aiObjects;
                 }
                 if (mesh) {
-                    mesh.position.copy(data.pos);
+                    mesh.position.set(data.pos.x, data.pos.y, data.pos.z);
                     mesh.castShadow = true;
                     scene.add(mesh);
                     collidableMeshes.push(mesh);
+                    window.collidableMeshes = collidableMeshes;
                     placedObjectsData.push(data);
                 }
             }
@@ -1252,21 +1370,21 @@
                     cycleForge(e.shiftKey ? -1 : 1);
                 }
                 if (e.code === 'KeyQ') window.unequipHeldItem();
-                // T = focus AI Idea input,  G = focus AI Response textarea
+                // T = type a Forge idea
                 if (e.code === 'KeyT') {
+                    e.preventDefault();
                     document.exitPointerLock();
+                    const panel = document.getElementById('ai-forge');
+                    if (panel.classList.contains('collapsed')) window.togglePanel('ai-forge');
+                    // stop walking: the key-up of a held movement key would otherwise go to the text box
+                    Object.keys(keys).forEach(k => keys[k] = false);
                     setTimeout(() => document.getElementById('ai-idea').focus(), 50);
                 }
-                if (e.code === 'KeyG') {
-                    document.exitPointerLock();
-                    setTimeout(() => document.getElementById('ai-response').focus(), 50);
-                }
             });
-            // When Escape pressed inside a forge input, give focus back to canvas
-            ['ai-idea', 'ai-response'].forEach(id => {
-                document.getElementById(id)?.addEventListener('keydown', e => {
-                    if (e.code === 'Escape') { e.preventDefault(); renderer.domElement.requestPointerLock(); }
-                });
+            // In the Forge box: Enter forges, Escape goes back to the game
+            document.getElementById('ai-idea').addEventListener('keydown', e => {
+                if (e.code === 'Enter' || e.code === 'NumpadEnter') { e.preventDefault(); window.forgeItem(); }
+                if (e.code === 'Escape') { e.preventDefault(); e.target.blur(); renderer.domElement.requestPointerLock(); }
             });
             window.addEventListener('keyup', e => keys[e.code] = false);
 
@@ -1281,12 +1399,19 @@
                 raycaster.setFromCamera(new THREE.Vector2(0, 0), camera);
                 const hits = raycaster.intersectObjects(collidableMeshes, true);
                 if (hits.length > 0 && hits[0].distance < 5) {
-                    const obj = hits[0].object;
-                    const root = obj.parent?.userData?.type ? obj.parent : obj;
+                    const root = rootOf(hits[0].object);
                     if (root.userData.onUse) {
+                        if (root.userData.ownerOnly && root.userData._mpIsOwner === false) { notify('🔒 Only its owner can use this'); return; }
                         try { root.userData.onUse.call(root); } catch (e) { console.error(e); }
                     }
                 }
+            }
+
+            /** The placed object a ray hit belongs to (a hit on one of its parts returns the whole object). */
+            function rootOf(obj) {
+                let o = obj;
+                while (o.parent && o.parent !== scene && !collidableMeshes.includes(o)) o = o.parent;
+                return o;
             }
 
             function tryDeleteLookAt() {
@@ -1294,19 +1419,37 @@
                 raycaster.setFromCamera(new THREE.Vector2(0, 0), camera);
                 const hits = raycaster.intersectObjects(collidableMeshes, true);
                 if (hits.length > 0 && hits[0].distance < 6) {
-                    const obj = hits[0].object;
+                    const obj = rootOf(hits[0].object);
                     if (obj.userData.type === 'resource' || obj.userData.type === 'coin_pickup') return; // can't delete resources
                     if (obj.userData.mpAvatar) return; // can't delete other players
                     const delPos = obj.position.clone();
-                    scene.remove(obj);
-                    collidableMeshes = collidableMeshes.filter(m => m !== obj);
+                    removePlacedObject(obj);
                     placedObjectsData = placedObjectsData.filter(d => {
                         const v = new THREE.Vector3(d.pos.x, d.pos.y, d.pos.z);
                         return v.distanceTo(delPos) > 0.1;
                     });
-                    window.collidableMeshes = collidableMeshes;
                     mpSend({ type: 'delete_object', pos: { x: delPos.x, y: delPos.y, z: delPos.z } }); // ← sync
-                    notify('🗑 Block removed');
+                    notify(`🗑 ${obj.userData.name || 'Block'} removed`);
+                }
+            }
+
+            /** Take an object out of the world completely: scene, collisions, AI ticking and its camera. */
+            function removePlacedObject(obj) {
+                scene.remove(obj);
+                collidableMeshes = collidableMeshes.filter(m => m !== obj);
+                window.collidableMeshes = collidableMeshes;
+                aiObjects = aiObjects.filter(m => m !== obj);
+                window.aiObjects = aiObjects;
+                stopCamera(obj);
+            }
+
+            /** Run an object's per-frame AI code. Errors are logged once per object instead of every frame. */
+            function runTick(obj) {
+                const u = obj.userData;
+                if (!u.onTick || u._mpRemoteFeed) return;
+                try { u.onTick.call(obj); }
+                catch (e) {
+                    if (!u._tickErrLogged) { u._tickErrLogged = true; console.warn(`[forge] ${u.name || 'object'} onTick error:`, e); }
                 }
             }
 
@@ -1374,6 +1517,7 @@
                         vel: { x: 0, y: 0, z: 0 },
                         onTickString: mesh.userData.onTickString,
                         onUseString: mesh.userData.onUseString,
+                        parts: mesh.userData.parts || [],
                     };
                     pendingAIObject = null;
                     currentTool = 'block'; window.currentTool = 'block';
@@ -1397,6 +1541,17 @@
                     let snapPos = pt.clone().add(n);
                     const yOff = 0.5;
                     snapPos.set(Math.round(snapPos.x), Math.max(yOff, snapPos.y), Math.round(snapPos.z));
+                    if (objData.type === 'ai_custom') {
+                        // Rest the object's real bottom (parts included) on what was clicked, so tall objects
+                        // are not half buried in the ground
+                        mesh.position.set(0, 0, 0);
+                        mesh.updateMatrixWorld(true);
+                        const lift = -new THREE.Box3().setFromObject(mesh).min.y;
+                        if (Number.isFinite(lift)) {
+                            snapPos.y = norm.y > 0.5 ? pt.y + lift : Math.max(lift, snapPos.y);
+                            snapPos.y = Math.round(snapPos.y * 100) / 100;
+                        }
+                    }
 
                     mesh.position.copy(snapPos);
                     mesh.castShadow = true;
@@ -1440,151 +1595,85 @@
             }
 
             // ── AI FORGE ──────────────────────────────────────────────────────────────
-            window.copyPrompt = () => {
-                const input = document.getElementById('ai-idea').value || 'surprise me';
-                const prompt = `You are an expert Three.js Game Engine Scripter. The user wants: "${input}".
-Respond ONLY with a raw JSON object. NO markdown. NO explanation. Just JSON.
+            // The player types what they want; the server asks the Claude CLI (see server.js and forge-prompt.js)
+            // and sends back a forge definition, which is built here and shared with the room.
+            let forgeBusy = false;
+            function setForgeStatus(text, kind = '') {
+                const el = document.getElementById('forge-status');
+                el.textContent = text;
+                el.className = kind;
+            }
 
-OBJECT TYPE — choose one automatically based on the request:
-- TYPE 1 "world": an independent object placed in the world (e.g. a lamp, a black hole, a fountain). Lives at a fixed world position.
-- TYPE 2 "held": something the player carries or wears (e.g. a gun, a skateboard, a jetpack). Attaches to the player body and follows them everywhere.
-Set "itemType" to "world" or "held". If the user describes something you hold, wear, ride, or use as equipment → "held".
-
-FOR HELD ITEMS ONLY:
-- "attachTo": "camera" for hand-held first-person items (gun, flashlight, sword). "player" for worn/ridden items (skateboard, jetpack, armor).
-- "holdOffset": [x,y,z] position offset from attach point. Camera: right=[0.3,-0.3,-0.8]. Centered=[0,-0.25,-0.7]. Player-worn: below feet=[0,-1.5,0].
-- "holdRotation": [x,y,z] Euler rotation in radians.
-- Set "physics":false always for held items.
-- E KEY fires onUseCode directly on the held item — no raycast needed.
-- For a GUN onUseCode — copy exactly: var cam=window.camera;var b=new window.THREE.Mesh(new window.THREE.SphereGeometry(0.08),new window.THREE.MeshStandardMaterial({color:0xffff00,emissive:0xffff00,emissiveIntensity:1}));var d=new window.THREE.Vector3();cam.getWorldDirection(d);cam.getWorldPosition(b.position);b.position.addScaledVector(d,1.2);b.userData.velocity=d.clone().multiplyScalar(0.6);b.userData.physics=true;b.userData.type='ai_custom';window.scene.add(b);window.aiObjects.push(b);window.collidableMeshes.push(b);window.notify('💥 BANG!');
-- For a SKATEBOARD/JETPACK onTickCode — use window.keys for input: var fwd=new window.THREE.Vector3();window.camera.getWorldDirection(fwd);fwd.y=0;fwd.normalize();var side=new window.THREE.Vector3().crossVectors(new window.THREE.Vector3(0,1,0),fwd).normalize();if(window.keys['KeyW'])window.player.position.addScaledVector(fwd,0.18);if(window.keys['KeyS'])window.player.position.addScaledVector(fwd,-0.12);if(window.keys['KeyA'])window.player.position.addScaledVector(side,0.12);if(window.keys['KeyD'])window.player.position.addScaledVector(side,-0.12);
-- window.keys — live keyboard state object, e.g. window.keys['KeyW'], window.keys['Space'].
-- window.equipHeldItem(mesh, attachTo, offset, rotation) — engine API to equip programmatically.
-- window.unequipHeldItem() — drops current held item. Player presses Q to drop.
-- 'this' in onTickCode/onUseCode = the held item mesh (parented to camera or player).
-
-VISUAL QUALITY — MANDATORY:
-- Objects MUST visually resemble what was requested. A single plain box is NEVER acceptable for recognizable objects.
-- Use "parts" array to compose multiple pieces. Build guns from barrel+handle+trigger, skateboards from deck+wheels+trucks, swords from blade+hilt+guard.
-- Realistic colors: wood=0x8B4513, steel=0x888888, black rubber=0x111111, gold=0xFFD700, glass=0xaaddff, flesh=0xffcc88.
-- parts[] schema: {"geometry":"box|sphere|cylinder","color":"0xrrggbb","scale":[x,y,z],"offset":[x,y,z],"rotation":[rx,ry,rz]}
-- For a GUN: main=long thin barrel box, parts=[handle box angled down, trigger tiny box, magazine box].
-- For a SKATEBOARD: main=flat deck box, parts=[4 cylinder wheels at corners, 2 thin truck boxes].
-- For a SWORD: main=thin tall blade box, parts=[cross-guard flat box, handle cylinder, pommel sphere].
-- Keep part scales relative to the main geometry (which is 1 unit by default, then scaled by "scale").
-
-ENGINE API & RULES:
-1. 'this' = the THREE.Mesh. Use 'this.userData' for state.
-2. 'window.player': THREE.Group at player world position. 'window.camera': PerspectiveCamera.
-3. 'window.THREE': global Three.js. ALWAYS prefix with 'window.THREE.'. NEVER 'new THREE.'.
-4. "physics":true enables gravity, bounce, block collision natively (engine handles it). NEVER true for held items.
-5. Modify 'this.userData.velocity' (Vector3) for impulse-based motion. DO NOT write custom gravity.
-6. Canvas text: if(!this.userData.ctx){this.userData.canvas=document.createElement('canvas');this.userData.ctx=this.userData.canvas.getContext('2d');this.material.map=new window.THREE.CanvasTexture(this.userData.canvas);}
-7. Image URL: new window.THREE.TextureLoader().load('URL',tex=>{this.material.map=tex;this.material.needsUpdate=true;})
-8. CORS images: use upload.wikimedia.org or similar.
-9. Guard fetches with this.userData.fetched flag. Exact: fetch(url).then(r=>r.json()).then(data=>{})
-10. ONE-LINE minified code. Use \\n for display newlines.
-11. Construct URLs by splitting strings to avoid auto-formatting.
-12. LIVE CAMERA / getUserMedia: set this.userData.isVideoBoard=true AND store canvas as this.userData.videoCanvas.
-13. OWNER-ONLY: set this.userData.ownerOnly=true for items only the placer can use.
-14. CROSS-OBJECT: window.aiObjects = physics-managed AI meshes. window.collidableMeshes = EVERY solid object in the world (blocks, rocks, AI objects). Use collidableMeshes to affect everything.
-15. SPATIAL QUERY: window.getNearbyObjects(position, radius) returns ALL nearby collidable objects including player-placed blocks.
-16. MAX SCALE: each axis capped at 20.
-17. FLOATING OBJECTS: set "physics":false and manually control position in onTickCode. Do NOT rely on physics:true for anything that should float or orbit — it always adds downward gravity.
-18. PULL/PUSH PLAYER VERTICALLY: use window.playerVelY (writable, live). To suck the player upward: window.playerVelY += 0.04 each frame. Engine gravity is -0.018/frame so force must exceed that to actually lift the player.
-19. WAKE ANY OBJECT INTO PHYSICS: call window.pullIntoPhysics(obj) to make any object (block, rock, AI object) obey physics and be moveable. ALWAYS call this before modifying obj.userData.velocity on objects from getNearbyObjects.
-20. GRAVITY WELL / BLACK HOLE — full pattern (floating, pulls ALL nearby objects including blocks, pulls player):
-    "physics":false, onTickCode: var pull=7;var str=0.018;var near=window.getNearbyObjects(this.position,pull);near.forEach(function(o){if(o===this||o.userData.type==='ai_held'||o.userData.mpAvatar)return;window.pullIntoPhysics(o);var d=this.position.clone().sub(o.position);var ls=d.lengthSq();if(ls>0.01)o.userData.velocity.addScaledVector(d.normalize(),str/Math.sqrt(ls));}.bind(this));var P=window.player.position;var dp=this.position.clone().sub(P);var lp=dp.lengthSq();if(lp<pull*pull&&lp>0.01){var fp=str*1.5/Math.sqrt(lp);P.addScaledVector(dp.normalize(),fp);window.playerVelY+=dp.normalize().y*fp;}this.rotation.y+=0.04;
-
-JSON SCHEMA — WORLD OBJECT:
-{
-  "name":"Short Name",
-  "itemType":"world",
-  "geometry":"box|sphere|cylinder",
-  "color":"0xffffff",
-  "scale":[1,1,1],
-  "physics":true,
-  "onTickCode":"minified js",
-  "onUseCode":"minified js",
-  "parts":[]
-}
-
-JSON SCHEMA — HELD ITEM:
-{
-  "name":"Short Name",
-  "itemType":"held",
-  "attachTo":"camera|player",
-  "holdOffset":[0.3,-0.3,-0.8],
-  "holdRotation":[0,0,0],
-  "geometry":"box|sphere|cylinder",
-  "color":"0xffffff",
-  "scale":[1,1,1],
-  "physics":false,
-  "onTickCode":"minified js -- runs every frame",
-  "onUseCode":"minified js -- runs on E press",
-  "parts":[]
-}`;
-                navigator.clipboard.writeText(prompt);
-                notify('📋 Prompt copied! Paste into Gemini/ChatGPT.');
-            };
-
-            window.spawnAIObject = () => {
+            window.forgeItem = async () => {
+                const input = document.getElementById('ai-idea');
+                const idea = input.value.trim();
+                if (forgeBusy) return;
+                if (!idea) { setForgeStatus('Type what you want first.', 'err'); input.focus(); return; }
+                forgeBusy = true;
+                const btn = document.getElementById('forge-go');
+                btn.disabled = true;
+                setForgeStatus(`Forging "${idea}"…`, 'busy');
+                const started = performance.now();
                 try {
-                    let raw = document.getElementById('ai-response').value;
-                    let clean = raw.replace(/```json/gi, '').replace(/```javascript/gi, '').replace(/```js/gi, '').replace(/```/g, '').trim();
-                    clean = clean.replace(/"([^"\\]*(?:\\.[^"\\]*)*)"/g, m => m.replace(/\r?\n/g, '\\n'));
-                    let data;
-                    try { data = JSON.parse(clean); } catch (e) { data = new Function('return ' + clean)(); }
-
-                    const mesh = buildGeomFromForgeDef(data);
-
-                    mesh.userData.physics = data.physics === true;
-                    mesh.userData.velocity = new THREE.Vector3(0, 0, 0);
-                    mesh.userData.onTickString = data.onTickCode || '';
-                    mesh.userData.onUseString = data.onUseCode || '';
-                    if (data.onTickCode) mesh.userData.onTick = new Function(data.onTickCode);
-                    if (data.onUseCode) mesh.userData.onUse = new Function(data.onUseCode);
-                    mesh.userData.type = 'ai_custom';
-                    mesh.userData.name = data.name;
-
-                    const forgeDef = {
-                        name: data.name || 'AI Object',
-                        itemType: data.itemType || 'world',
-                        attachTo: data.attachTo || 'camera',
-                        holdOffset: data.holdOffset || null,
-                        holdRotation: data.holdRotation || null,
-                        geometry: data.geometry || 'box',
-                        color: data.color || '0xffffff',
-                        scale: data.scale || [1, 1, 1],
-                        physics: data.physics === true,
-                        onTickCode: data.onTickCode || '',
-                        onUseCode: data.onUseCode || '',
-                        parts: data.parts || [],
-                    };
-                    addSharedForge(forgeDef);
-                    mpSend({ type: 'share_forge', forge: forgeDef });
-
-                    document.getElementById('ai-response').value = '';
-                    document.getElementById('ai-idea').value = '';
-                    renderer.domElement.requestPointerLock();
-
-                    if (forgeDef.itemType === 'held') {
-                        window.equipHeldItem(mesh, forgeDef.attachTo, forgeDef.holdOffset, forgeDef.holdRotation, forgeDef);
-                        currentForgeIndex = allForges.length - 1;
-                        document.getElementById('active-item').innerText = `✋ Holding: ${forgeDef.name.toUpperCase()}`;
-                        notify(`✋ ${forgeDef.name} equipped! (Q to drop)`);
-                    } else {
-                        pendingAIObject = mesh;
-                        currentTool = 'ai'; window.currentTool = 'ai';
-                        currentForgeIndex = allForges.length - 1;
-                        document.getElementById('active-item').innerText = `Equipped: ${forgeDef.name.toUpperCase()}`;
-                        notify(`✨ ${forgeDef.name} ready to place!`);
-                    }
+                    const res = await fetch('/api/forge', {
+                        method: 'POST',
+                        headers: { 'Content-Type': 'application/json' },
+                        body: JSON.stringify({ idea }),
+                    });
+                    const body = await res.json().catch(() => ({}));
+                    if (!res.ok || !body.forge) throw new Error(body.error || `server error ${res.status}`);
+                    spawnFromForgeDef(body.forge);
+                    input.value = '';
+                    setForgeStatus(`✨ ${body.forge.name} forged in ${((performance.now() - started) / 1000).toFixed(0)} s`);
                 } catch (e) {
-                    alert('Parse failed! Check console.');
-                    console.error(e);
+                    const msg = e instanceof TypeError ? 'Cannot reach the game server (is server.js running?)' : e.message;
+                    setForgeStatus(`❌ ${msg}`, 'err');
+                    console.error('[forge]', e);
+                } finally {
+                    forgeBusy = false;
+                    btn.disabled = false;
                 }
             };
+
+            /** Build a forge definition, add it to the library, share it with the room and equip it. */
+            function spawnFromForgeDef(data) {
+                const forgeDef = {
+                    name: String(data.name || 'AI Object'),
+                    itemType: data.itemType === 'held' ? 'held' : 'world',
+                    attachTo: data.attachTo || 'camera',
+                    holdOffset: data.holdOffset || null,
+                    holdRotation: data.holdRotation || null,
+                    geometry: data.geometry || 'box',
+                    color: data.color || '0xffffff',
+                    scale: data.scale || [1, 1, 1],
+                    physics: data.physics === true,
+                    onTickCode: data.onTickCode || '',
+                    onUseCode: data.onUseCode || '',
+                    parts: data.parts || [],
+                };
+                // Two forges with the same name would shadow each other in the library: number the new one
+                let name = forgeDef.name, n = 2;
+                while (allForges.some(f => f.name === name)) name = `${forgeDef.name} ${n++}`;
+                forgeDef.name = name;
+
+                const mesh = makeForgeMesh(forgeDef);
+                addSharedForge(forgeDef);
+                mpSend({ type: 'share_forge', forge: forgeDef });
+                currentForgeIndex = allForges.findIndex(f => f.name === forgeDef.name);
+                renderForgeLibrary();
+                renderer.domElement.requestPointerLock();
+
+                if (forgeDef.itemType === 'held') {
+                    window.equipHeldItem(mesh, forgeDef.attachTo, forgeDef.holdOffset, forgeDef.holdRotation, forgeDef);
+                    document.getElementById('active-item').innerText = `✋ Holding: ${forgeDef.name.toUpperCase()}`;
+                    notify(`✋ ${forgeDef.name} equipped! (E to use, Q to drop)`);
+                } else {
+                    pendingAIObject = mesh;
+                    currentTool = 'ai'; window.currentTool = 'ai';
+                    document.getElementById('active-item').innerText = `Equipped: ${forgeDef.name.toUpperCase()}`;
+                    notify(`✨ ${forgeDef.name} ready: click to place`);
+                }
+            }
 
             // ── MINIMAP ───────────────────────────────────────────────────────────────
             function updateMinimap() {
@@ -1819,7 +1908,7 @@ JSON SCHEMA — HELD ITEM:
                     aiObjects.forEach((obj, idx) => {
                         // Held items: just run onTick, position managed by parent transform
                         if (obj.userData.type === 'ai_held') {
-                            try { if (obj.userData.onTick) obj.userData.onTick.call(obj); } catch (e) { }
+                            runTick(obj);
                             return;
                         }
 
@@ -1892,7 +1981,7 @@ JSON SCHEMA — HELD ITEM:
 
                         // onTick: always for nearby, every 4 frames for distant (stagger by index)
                         if (distSq < TICK_CULL_SQ || (_frameCount + idx) % 4 === 0) {
-                            try { if (obj.userData.onTick) obj.userData.onTick.call(obj); } catch (e) { }
+                            runTick(obj);
                         }
                     });
 
@@ -1971,7 +2060,7 @@ JSON SCHEMA — HELD ITEM:
                 'border:1px solid rgba(255,215,0,0.3);border-radius:2px;',
                 'pointer-events:none;z-index:190;display:none;letter-spacing:1px;'
             ].join('');
-            resumeToast.textContent = 'Click game to resume  |  Esc = unlock cursor to use menus  |  T=Forge Idea  G=Forge Response';
+            resumeToast.textContent = 'Click game to resume  |  Esc = unlock cursor to use menus  |  T = Forge something';
             document.body.appendChild(resumeToast);
 
             // Patch startGame to set flag
@@ -2003,7 +2092,7 @@ JSON SCHEMA — HELD ITEM:
 
                 aiObjects.forEach(obj => {
                     if (obj.userData.type === 'ai_held') {
-                        try { if (obj.userData.onTick) obj.userData.onTick.call(obj); } catch (e) { }
+                        runTick(obj);
                         return;
                     }
                     if (obj.userData.physics && !obj.userData._settled) {
@@ -2018,7 +2107,7 @@ JSON SCHEMA — HELD ITEM:
                             if (Math.abs(obj.userData.velocity.y) < 0.02) obj.userData.velocity.y = 0;
                         }
                     }
-                    try { if (obj.userData.onTick) obj.userData.onTick.call(obj); } catch (e) { }
+                    runTick(obj);
                 });
 
                 // Coin spin (use cached pickups)
@@ -2139,10 +2228,11 @@ JSON SCHEMA — HELD ITEM:
 
             function mpUpdatePlayerList() {
                 const el = document.getElementById('mp-players');
-                if (mpPeers.size === 0) { el.textContent = ''; return; }
+                if (mpPeers.size === 0) { el.textContent = ''; el.style.display = 'none'; return; }
+                el.style.display = 'block';
                 let html = '<div style="color:#aaa;margin-bottom:2px">👥 Online:</div>';
                 mpPeers.forEach((peer, id) => {
-                    html += `<div>• ${peer.name}</div>`;
+                    html += `<div>• ${escapeHtml(peer.name)}</div>`;
                 });
                 el.innerHTML = html;
             }
@@ -2183,7 +2273,7 @@ JSON SCHEMA — HELD ITEM:
                         case 'welcome': {
                             mpMyId = msg.playerId;
                             // Load world objects placed by others before we joined
-                            (msg.worldState || []).forEach(objData => recreateObject(objData));
+                            (msg.worldState || []).forEach(objData => recreateObject(objData, true));
                             // Load forges shared by players already in the room
                             (msg.roomForges || []).forEach(f => addSharedForge(f));
                             // Add avatars of players already in the room
@@ -2233,7 +2323,7 @@ JSON SCHEMA — HELD ITEM:
 
                         case 'place_object': {
                             if (msg.playerId === mpMyId) break;
-                            recreateObject(msg.objData);
+                            recreateObject(msg.objData, true);
                             break;
                         }
 
@@ -2263,12 +2353,10 @@ JSON SCHEMA — HELD ITEM:
                                 return m.position.distanceTo(delP) < 0.5;
                             });
                             if (toRemove) {
-                                scene.remove(toRemove);
-                                collidableMeshes = collidableMeshes.filter(m => m !== toRemove);
+                                removePlacedObject(toRemove);
                                 placedObjectsData = placedObjectsData.filter(d => {
                                     return new THREE.Vector3(d.pos.x, d.pos.y, d.pos.z).distanceTo(delP) > 0.1;
                                 });
-                                window.collidableMeshes = collidableMeshes;
                             }
                             break;
                         }
@@ -2280,46 +2368,34 @@ JSON SCHEMA — HELD ITEM:
                         }
 
                         case 'video_frame': {
-                            // Find the board at the sent position and update its texture
+                            // A frame from the player who owns a video board: find our copy of that board by position.
+                            // (Match any placed object there, not only ones already flagged: the flag is set by the
+                            // board's own code, which may not have run yet on this side.)
+                            if (!msg.boardPos || typeof msg.frameData !== 'string') break;
                             const fp = new THREE.Vector3(msg.boardPos.x, msg.boardPos.y, msg.boardPos.z);
-                            const board = collidableMeshes.find(m =>
-                                m.userData.isVideoBoard && m.position.distanceTo(fp) < 0.5
-                            );
-                            if (board) {
-                                // Load frame as Image → update material map
-                                if (!board.userData._mpRxImg) {
-                                    board.userData._mpRxImg = new Image();
-                                    board.userData._mpRxImg.onload = () => {
-                                        if (!board.userData._mpRxCanvas) {
-                                            board.userData._mpRxCanvas = document.createElement('canvas');
-                                            board.userData._mpRxCanvas.width = 512;
-                                            board.userData._mpRxCanvas.height = 512;
-                                        }
-                                        const ctx = board.userData._mpRxCanvas.getContext('2d');
-                                        ctx.drawImage(board.userData._mpRxImg, 0, 0, 512, 512);
-                                        if (!board.userData._mpRxTex) {
-                                            board.userData._mpRxTex = new THREE.CanvasTexture(board.userData._mpRxCanvas);
-                                            board.material.map = board.userData._mpRxTex;
-                                        }
-                                        board.userData._mpRxTex.needsUpdate = true;
+                            const board = collidableMeshes.find(m => m.userData.isVideoBoard && m.position.distanceTo(fp) < 0.5)
+                                || collidableMeshes.find(m => m.userData.type === 'ai_custom' && m.position.distanceTo(fp) < 0.5);
+                            if (!board || !board.material) break;
+                            const u = board.userData;
+                            u.isVideoBoard = true;
+                            u._mpRemoteFeed = true; // the owner's video wins over anything this copy draws itself
+                            if (!u._mpRxImg) {
+                                u._mpRxCanvas = document.createElement('canvas');
+                                u._mpRxCanvas.width = 512; u._mpRxCanvas.height = 384;
+                                u._mpRxTex = new THREE.CanvasTexture(u._mpRxCanvas);
+                                u._mpRxImg = new Image();
+                                u._mpRxImg.onload = () => {
+                                    u._mpRxCanvas.getContext('2d').drawImage(u._mpRxImg, 0, 0, 512, 384);
+                                    u._mpRxTex.needsUpdate = true;
+                                    if (board.material.map !== u._mpRxTex) {
+                                        board.material.map = u._mpRxTex;
+                                        board.material.color.setHex(0xffffff);
                                         board.material.needsUpdate = true;
-                                    };
-                                }
-                                board.userData._mpRxImg.src = msg.frameData;
-                                // Show who's streaming in top-left corner
-                                if (!board.userData._mpRxLabel) {
-                                    board.userData._mpRxLabel = true;
-                                    // Draw initial placeholder the first time
-                                    if (board.userData.ctx) {
-                                        board.userData.ctx.fillStyle = '#111';
-                                        board.userData.ctx.fillRect(0, 0, 512, 512);
-                                        board.userData.ctx.fillStyle = '#ffd700';
-                                        board.userData.ctx.font = '28px Courier New';
-                                        board.userData.ctx.fillText(`📡 Live: ${msg.name}`, 20, 260);
-                                        if (board.userData.tex) board.userData.tex.needsUpdate = true;
                                     }
-                                }
+                                };
+                                notify(`📡 ${msg.name || 'A player'} is streaming live video`);
                             }
+                            u._mpRxImg.src = msg.frameData;
                             break;
                         }
                     }
@@ -2348,10 +2424,11 @@ JSON SCHEMA — HELD ITEM:
             };
 
             // ── VIDEO FRAME RELAY ──────────────────────────────────────────────
-            // Every 200ms: find locally-placed video boards and send a JPEG frame
-            // to all other players via WebSocket.
+            // 10 times a second: find video boards this player placed and send a small JPEG frame
+            // to the other players in the room via WebSocket.
             setInterval(() => {
                 if (!mpSocket || mpSocket.readyState !== WebSocket.OPEN) return;
+                if (mpPeers.size === 0) return; // nobody else to watch it
                 collidableMeshes.forEach(m => {
                     if (!m.userData.isVideoBoard) return;
                     if (!m.userData._mpIsOwner) return;  // only the placer broadcasts
@@ -2375,7 +2452,7 @@ JSON SCHEMA — HELD ITEM:
                         });
                     } catch (e) { /* tainted canvas — ignore */ }
                 });
-            }, 200);
+            }, 100);
 
             // ── END MULTIPLAYER CLIENT ───────────────────────────────────────
 
